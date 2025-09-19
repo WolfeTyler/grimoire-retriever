@@ -1,46 +1,66 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "grimoire-retriever"
 version = "0.1.0"
-description = "A RAG-powered lore notes search utility for fantasy world-building content"
+description = "A RAG-powered lore notes search utility that retrieves fantasy world-building content with cited source snippets"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
-    {name = "Your Name", email = "you@example.com"}
+    {name = "Grimoire Team", email = "grimoire@example.com"}
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "chromadb>=0.4.0",
-    "fastapi>=0.100.0",
-    "uvicorn>=0.23.0",
-    "sentence-transformers>=2.2.0",
-    "transformers>=4.30.0",
-    "torch>=2.0.0",
-    "pydantic>=2.0.0",
+    "chromadb>=0.4.22",
+    "fastapi>=0.109.0",
+    "uvicorn>=0.27.0",
+    "sentence-transformers>=2.3.1",
+    "transformers>=4.37.0",
+    "torch>=2.1.0",
+    "pydantic>=2.5.0",
+    "pydantic-settings>=2.1.0",
     "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.26.0",
+    "ruff>=0.1.0",
+]
+notebook = [
     "jupyter>=1.0.0",
-    "ipykernel>=6.0.0",
+    "ipykernel>=6.28.0",
+    "matplotlib>=3.8.0",
+    "pandas>=2.1.0",
 ]
 
 [project.scripts]
 grimoire-ingest = "grimoire_retriever.ingest:main"
+grimoire-api = "grimoire_retriever.api:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/grimoire_retriever"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
