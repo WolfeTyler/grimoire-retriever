@@ -1,79 +1,114 @@
 """Configuration management for Grimoire Retriever."""
 
+import os
+import logging
 from pathlib import Path
 from typing import Optional
-
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings
+from functools import lru_cache
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
-
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        env_prefix="GRIMOIRE_",
-        case_sensitive=False,
-    )
-
-    # Embedding model configuration
-    embedding_model: str = Field(
-        default="all-MiniLM-L6-v2",
-        description="Sentence transformer model for embeddings",
-    )
-
-    # ChromaDB configuration
-    chroma_persist_dir: Path = Field(
-        default=Path("./data/chroma"),
-        description="Directory for ChromaDB persistence",
-    )
-    chroma_collection_name: str = Field(
-        default="grimoire_lore",
-        description="Name of the ChromaDB collection",
-    )
-
-    # Chunking configuration
-    chunk_size: int = Field(
-        default=512,
-        description="Maximum size of text chunks in characters",
-    )
-    chunk_overlap: int = Field(
-        default=50,
-        description="Overlap between consecutive chunks",
-    )
-
-    # API configuration
-    api_host: str = Field(
-        default="0.0.0.0",
-        description="Host to bind the API server",
-    )
-    api_port: int = Field(
-        default=8000,
-        description="Port for the API server",
-    )
-
-    # Retrieval configuration
-    default_top_k: int = Field(
-        default=5,
-        description="Default number of results to return",
-    )
-    max_top_k: int = Field(
-        default=20,
-        description="Maximum allowed top_k value",
-    )
-
-    # Lore notes directory
-    lore_notes_dir: Optional[Path] = Field(
-        default=None,
-        description="Directory containing markdown lore notes",
-    )
+    
+    # ChromaDB settings
+    chroma_persist_directory: str = "./data/chroma_db"
+    chroma_collection_name: str = "grimoire_lore"
+    
+    # Embedding settings
+    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_dimension: int = 384
+    
+    # Chunking settings
+    chunk_size: int = 512
+    chunk_overlap: int = 50
+    
+    # API settings
+    api_host: str = "0.0.0.0"
+    api_port: int = 8000
+    api_debug: bool = False
+    
+    # Retrieval settings
+    default_top_k: int = 5
+    similarity_threshold: float = 0.3
+    
+    # Logging settings
+    log_level: str = "INFO"
+    log_format: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    log_file: Optional[str] = None
+    
+    # Data paths
+    lore_notes_directory: str = "./data/lore_notes"
+    
+    class Config:
+        env_file = ".env"
+        env_prefix = "GRIMOIRE_"
+        case_sensitive = False
 
 
+@lru_cache()
 def get_settings() -> Settings:
-    """Get application settings singleton."""
+    """Get cached settings instance."""
     return Settings()
 
 
-# Global settings instance
-settings = get_settings()
+def setup_logging(settings: Optional[Settings] = None) -> logging.Logger:
+    """Configure application logging.
+    
+    Args:
+        settings: Optional settings instance. Uses default if not provided.
+        
+    Returns:
+        Configured logger instance.
+    """
+    if settings is None:
+        settings = get_settings()
+    
+    # Create logger
+    logger = logging.getLogger("grimoire_retriever")
+    logger.setLevel(getattr(logging, settings.log_level.upper()))
+    
+    # Remove existing handlers
+    logger.handlers.clear()
+    
+    # Create formatter
+    formatter = logging.Formatter(settings.log_format)
+    
+    # Console handler
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(getattr(logging, settings.log_level.upper()))
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+    
+    # File handler (optional)
+    if settings.log_file:
+        log_path = Path(settings.log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(settings.log_file)
+        file_handler.setLevel(getattr(logging, settings.log_level.upper()))
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    
+    return logger
+
+
+def ensure_directories(settings: Optional[Settings] = None) -> None:
+    """Ensure required directories exist.
+    
+    Args:
+        settings: Optional settings instance. Uses default if not provided.
+    """
+    if settings is None:
+        settings = get_settings()
+    
+    directories = [
+        settings.chroma_persist_directory,
+        settings.lore_notes_directory,
+    ]
+    
+    for directory in directories:
+        Path(directory).mkdir(parents=True, exist_ok=True)
+
+
+# Initialize logger on module import
+logger = setup_logging()
