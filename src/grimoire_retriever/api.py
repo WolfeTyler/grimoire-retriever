@@ -1,147 +1,155 @@
-"""FastAPI endpoint for querying lore with natural language questions."""
+"""FastAPI application for querying lore with natural language."""
 
-import os
-from typing import List, Optional
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+from typing import Optional
+import logging
 
-import chromadb
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from sentence_transformers import SentenceTransformer
+from .schemas import QueryRequest, QueryResponse, Citation, HealthResponse
+from .retriever import LoreRetriever
+from .config import settings
 
-load_dotenv()
+logger = logging.getLogger(__name__)
 
-# Configuration
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-COLLECTION_NAME = "grimoire_lore"
-DEFAULT_TOP_K = 5
+# Global retriever instance
+_retriever: Optional[LoreRetriever] = None
+
+
+def get_retriever() -> LoreRetriever:
+    """Dependency to get the retriever instance."""
+    if _retriever is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Retriever not initialized. Please try again later."
+        )
+    return _retriever
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan handler for startup and shutdown."""
+    global _retriever
+    
+    # Startup
+    logger.info("Initializing Grimoire Retriever...")
+    try:
+        _retriever = LoreRetriever(
+            collection_name=settings.collection_name,
+            persist_directory=settings.chroma_persist_dir,
+            model_name=settings.embedding_model
+        )
+        logger.info("Retriever initialized successfully")
+    except Exception as e:
+        logger.error(f"Failed to initialize retriever: {e}")
+        raise
+    
+    yield
+    
+    # Shutdown
+    logger.info("Shutting down Grimoire Retriever...")
+    _retriever = None
+
 
 app = FastAPI(
-    title="Grimoire Retriever API",
-    description="RAG-powered lore notes search with cited source snippets",
-    version="0.1.0"
+    title="Grimoire Retriever",
+    description="A RAG-powered lore notes search utility for fantasy world-building content",
+    version="0.1.0",
+    lifespan=lifespan
 )
 
-# Global instances (initialized on startup)
-model: Optional[SentenceTransformer] = None
-collection: Optional[chromadb.Collection] = None
+# Configure CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-class QueryRequest(BaseModel):
-    """Request model for lore queries."""
-    question: str = Field(..., description="Natural language question about your lore")
-    top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=20, description="Number of results to return")
-
-
-class SourceCitation(BaseModel):
-    """A cited source passage from the lore documents."""
-    source_file: str
-    title: str
-    chunk_index: int
-    snippet: str
-    relevance_score: float
-
-
-class QueryResponse(BaseModel):
-    """Response model with cited sources."""
-    question: str
-    citations: List[SourceCitation]
-    answer_context: str = Field(description="Combined context from top sources for answering")
-
-
-@app.on_event("startup")
-async def startup_event():
-    """Initialize embedding model and ChromaDB connection on startup."""
-    global model, collection
-    
-    print(f"Loading embedding model: {EMBEDDING_MODEL}")
-    model = SentenceTransformer(EMBEDDING_MODEL)
-    
-    print(f"Connecting to ChromaDB at: {CHROMA_PERSIST_DIR}")
-    client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
-    
-    try:
-        collection = client.get_collection(name=COLLECTION_NAME)
-        print(f"Loaded collection with {collection.count()} documents")
-    except Exception as e:
-        print(f"Warning: Collection not found. Run ingestion first. Error: {e}")
-        collection = None
-
-
-@app.get("/health")
+@app.get("/health", response_model=HealthResponse)
 async def health_check():
-    """Check API health and collection status."""
-    return {
-        "status": "healthy",
-        "model_loaded": model is not None,
-        "collection_loaded": collection is not None,
-        "document_count": collection.count() if collection else 0
-    }
+    """Check if the service is healthy and ready."""
+    retriever_ready = _retriever is not None
+    
+    collection_size = 0
+    if retriever_ready:
+        try:
+            collection_size = _retriever.get_collection_size()
+        except Exception:
+            retriever_ready = False
+    
+    return HealthResponse(
+        status="healthy" if retriever_ready else "unhealthy",
+        retriever_ready=retriever_ready,
+        collection_size=collection_size
+    )
 
 
 @app.post("/query", response_model=QueryResponse)
-async def query_lore(request: QueryRequest):
-    """Query lore documents and return cited source snippets."""
-    if collection is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Lore collection not initialized. Run ingestion first."
+async def query_lore(
+    request: QueryRequest,
+    retriever: LoreRetriever = Depends(get_retriever)
+):
+    """
+    Query the lore database with a natural language question.
+    
+    Returns relevant passages with citations to source documents.
+    """
+    try:
+        results = retriever.query(
+            query_text=request.query,
+            n_results=request.n_results,
+            min_relevance=request.min_relevance
         )
-    
-    if model is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Embedding model not loaded."
-        )
-    
-    # Generate query embedding
-    query_embedding = model.encode(request.question).tolist()
-    
-    # Search ChromaDB
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=request.top_k,
-        include=["documents", "metadatas", "distances"]
-    )
-    
-    # Build citations from results
-    citations = []
-    for i in range(len(results["ids"][0])):
-        metadata = results["metadatas"][0][i]
-        distance = results["distances"][0][i]
-        # Convert distance to similarity score (assuming cosine distance)
-        relevance_score = 1 - (distance / 2)  # Normalize to 0-1 range
         
-        citations.append(SourceCitation(
-            source_file=metadata.get("source_file", "unknown"),
-            title=metadata.get("title", "Untitled"),
-            chunk_index=metadata.get("chunk_index", 0),
-            snippet=results["documents"][0][i],
-            relevance_score=round(relevance_score, 4)
-        ))
-    
-    # Combine top snippets for answer context
-    answer_context = "\n\n---\n\n".join(
-        f"[From: {c.title}]\n{c.snippet}" 
-        for c in citations[:3]  # Top 3 for context
-    )
-    
-    return QueryResponse(
-        question=request.question,
-        citations=citations,
-        answer_context=answer_context
-    )
+        citations = []
+        for result in results:
+            citation = Citation(
+                content=result.content,
+                source_file=result.source_file,
+                chunk_index=result.chunk_index,
+                relevance_score=result.relevance_score,
+                metadata=result.metadata
+            )
+            citations.append(citation)
+        
+        # Generate a simple answer summary
+        if citations:
+            answer = f"Found {len(citations)} relevant passage(s) from your lore collection."
+        else:
+            answer = "No relevant passages found for your query."
+        
+        return QueryResponse(
+            query=request.query,
+            answer=answer,
+            citations=citations
+        )
+        
+    except Exception as e:
+        logger.error(f"Query failed: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to process query: {str(e)}"
+        )
 
 
-@app.get("/stats")
-async def get_stats():
-    """Get statistics about the lore collection."""
-    if collection is None:
-        raise HTTPException(status_code=503, detail="Collection not initialized")
-    
-    return {
-        "collection_name": COLLECTION_NAME,
-        "total_chunks": collection.count(),
-        "embedding_model": EMBEDDING_MODEL
-    }
+@app.get("/collections/stats")
+async def get_collection_stats(
+    retriever: LoreRetriever = Depends(get_retriever)
+):
+    """Get statistics about the current lore collection."""
+    try:
+        size = retriever.get_collection_size()
+        return {
+            "collection_name": settings.collection_name,
+            "total_chunks": size,
+            "embedding_model": settings.embedding_model
+        }
+    except Exception as e:
+        logger.error(f"Failed to get collection stats: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to get collection stats: {str(e)}"
+        )
