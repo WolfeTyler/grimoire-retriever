@@ -1,151 +1,205 @@
-"""Ingest markdown lore notes into ChromaDB with automatic chunking."""
+"""Ingestion module for processing and storing lore documents."""
 
-import argparse
-import os
+import hashlib
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional
 
 import chromadb
-from chromadb.config import Settings
-from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer
+from chromadb.config import Settings as ChromaSettings
 
-load_dotenv()
-
-# Configuration from environment
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "512"))
-CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "50"))
-COLLECTION_NAME = "grimoire_lore"
+from .config import settings
+from .models import LoreChunk, LoreDocument
+from .embeddings import get_embedding_service
 
 
-def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> List[str]:
-    """Split text into overlapping chunks for better retrieval."""
-    if len(text) <= chunk_size:
-        return [text]
+class LoreIngestor:
+    """Handles ingestion of markdown lore files into ChromaDB."""
     
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end]
+    def __init__(self, collection_name: Optional[str] = None):
+        """Initialize the ingestor.
         
-        # Try to break at paragraph or sentence boundary
-        if end < len(text):
-            # Look for paragraph break
-            para_break = chunk.rfind("\n\n")
-            if para_break > chunk_size // 2:
-                chunk = chunk[:para_break]
-                end = start + para_break
-            else:
-                # Look for sentence break
-                for sep in [". ", "! ", "? "]:
-                    sent_break = chunk.rfind(sep)
-                    if sent_break > chunk_size // 2:
-                        chunk = chunk[:sent_break + 1]
-                        end = start + sent_break + 1
-                        break
-        
-        chunks.append(chunk.strip())
-        start = end - overlap
+        Args:
+            collection_name: Name of the ChromaDB collection. Defaults to settings value.
+        """
+        self.collection_name = collection_name or settings.collection_name
+        self._client: Optional[chromadb.Client] = None
+        self._collection = None
+        self._embedding_service = get_embedding_service()
     
-    return [c for c in chunks if c]  # Filter empty chunks
-
-
-def parse_markdown(filepath: Path) -> Tuple[str, dict]:
-    """Parse a markdown file and extract content with metadata."""
-    content = filepath.read_text(encoding="utf-8")
-    
-    # Extract title from first heading or filename
-    title = filepath.stem
-    lines = content.split("\n")
-    for line in lines:
-        if line.startswith("# "):
-            title = line[2:].strip()
-            break
-    
-    metadata = {
-        "source_file": str(filepath),
-        "title": title,
-    }
-    
-    return content, metadata
-
-
-def ingest_directory(lore_dir: str) -> int:
-    """Ingest all markdown files from a directory into ChromaDB."""
-    lore_path = Path(lore_dir)
-    if not lore_path.exists():
-        raise ValueError(f"Directory not found: {lore_dir}")
-    
-    # Initialize embedding model
-    print(f"Loading embedding model: {EMBEDDING_MODEL}")
-    model = SentenceTransformer(EMBEDDING_MODEL)
-    
-    # Initialize ChromaDB
-    print(f"Initializing ChromaDB at: {CHROMA_PERSIST_DIR}")
-    client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
-    
-    # Get or create collection
-    collection = client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"description": "Fantasy lore notes collection"}
-    )
-    
-    # Find all markdown files
-    md_files = list(lore_path.glob("**/*.md"))
-    print(f"Found {len(md_files)} markdown files")
-    
-    total_chunks = 0
-    for filepath in md_files:
-        print(f"Processing: {filepath}")
-        content, base_metadata = parse_markdown(filepath)
-        chunks = chunk_text(content)
-        
-        # Generate embeddings and add to collection
-        for i, chunk in enumerate(chunks):
-            chunk_id = f"{filepath.stem}_{i}"
-            embedding = model.encode(chunk).tolist()
-            
-            metadata = {
-                **base_metadata,
-                "chunk_index": i,
-                "chunk_count": len(chunks),
-            }
-            
-            collection.upsert(
-                ids=[chunk_id],
-                embeddings=[embedding],
-                documents=[chunk],
-                metadatas=[metadata]
+    @property
+    def client(self) -> chromadb.Client:
+        """Get or create the ChromaDB client."""
+        if self._client is None:
+            self._client = chromadb.PersistentClient(
+                path=settings.chroma_persist_directory,
+                settings=ChromaSettings(anonymized_telemetry=False)
             )
-            total_chunks += 1
+        return self._client
     
-    print(f"Ingested {total_chunks} chunks from {len(md_files)} files")
-    return total_chunks
-
-
-def main():
-    """CLI entrypoint for ingesting lore documents."""
-    parser = argparse.ArgumentParser(
-        description="Ingest markdown lore notes into ChromaDB"
-    )
-    parser.add_argument(
-        "--lore-dir",
-        type=str,
-        required=True,
-        help="Directory containing markdown lore files"
-    )
-    args = parser.parse_args()
+    @property
+    def collection(self):
+        """Get or create the ChromaDB collection."""
+        if self._collection is None:
+            self._collection = self.client.get_or_create_collection(
+                name=self.collection_name,
+                metadata={"hnsw:space": "cosine"}
+            )
+        return self._collection
     
-    try:
-        count = ingest_directory(args.lore_dir)
-        print(f"Successfully ingested {count} chunks")
-    except Exception as e:
-        print(f"Error during ingestion: {e}")
-        raise SystemExit(1)
-
-
-if __name__ == "__main__":
-    main()
+    def chunk_text(
+        self,
+        text: str,
+        chunk_size: int = 512,
+        chunk_overlap: int = 50
+    ) -> List[str]:
+        """Split text into overlapping chunks.
+        
+        Args:
+            text: The text to chunk.
+            chunk_size: Target size of each chunk in characters.
+            chunk_overlap: Number of overlapping characters between chunks.
+            
+        Returns:
+            List of text chunks.
+        """
+        if len(text) <= chunk_size:
+            return [text]
+        
+        chunks = []
+        start = 0
+        
+        while start < len(text):
+            end = start + chunk_size
+            
+            if end < len(text):
+                break_point = text.rfind('\n\n', start, end)
+                if break_point == -1 or break_point <= start:
+                    break_point = text.rfind('. ', start, end)
+                if break_point == -1 or break_point <= start:
+                    break_point = text.rfind(' ', start, end)
+                if break_point > start:
+                    end = break_point + 1
+            
+            chunk = text[start:end].strip()
+            if chunk:
+                chunks.append(chunk)
+            
+            start = end - chunk_overlap
+            if start >= len(text):
+                break
+        
+        return chunks
+    
+    def process_document(self, file_path: Path) -> LoreDocument:
+        """Process a markdown file into a LoreDocument.
+        
+        Args:
+            file_path: Path to the markdown file.
+            
+        Returns:
+            LoreDocument with parsed content and chunks.
+        """
+        content = file_path.read_text(encoding="utf-8")
+        
+        title = file_path.stem.replace("_", " ").replace("-", " ").title()
+        lines = content.split("\n")
+        if lines and lines[0].startswith("# "):
+            title = lines[0][2:].strip()
+        
+        chunk_texts = self.chunk_text(
+            content,
+            chunk_size=settings.chunk_size,
+            chunk_overlap=settings.chunk_overlap
+        )
+        
+        chunks = []
+        for idx, chunk_text in enumerate(chunk_texts):
+            chunk_id = hashlib.md5(
+                f"{file_path}:{idx}:{chunk_text[:50]}".encode()
+            ).hexdigest()
+            
+            chunk = LoreChunk(
+                id=chunk_id,
+                content=chunk_text,
+                source_file=str(file_path),
+                chunk_index=idx,
+                metadata={
+                    "title": title,
+                    "file_name": file_path.name
+                }
+            )
+            chunks.append(chunk)
+        
+        return LoreDocument(
+            title=title,
+            source_path=file_path,
+            content=content,
+            chunks=chunks
+        )
+    
+    def ingest_document(self, document: LoreDocument) -> int:
+        """Ingest a processed document into ChromaDB.
+        
+        Args:
+            document: The LoreDocument to ingest.
+            
+        Returns:
+            Number of chunks ingested.
+        """
+        if not document.chunks:
+            return 0
+        
+        texts = [chunk.content for chunk in document.chunks]
+        embeddings = self._embedding_service.embed_texts(texts)
+        
+        ids = [chunk.id for chunk in document.chunks]
+        metadatas = [
+            {
+                "source_file": chunk.source_file,
+                "chunk_index": chunk.chunk_index,
+                **chunk.metadata
+            }
+            for chunk in document.chunks
+        ]
+        
+        self.collection.upsert(
+            ids=ids,
+            documents=texts,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+        
+        return len(document.chunks)
+    
+    def ingest_directory(self, directory: Path, pattern: str = "**/*.md") -> dict:
+        """Ingest all matching files from a directory.
+        
+        Args:
+            directory: Root directory to search.
+            pattern: Glob pattern for matching files.
+            
+        Returns:
+            Dictionary with ingestion statistics.
+        """
+        directory = Path(directory)
+        files = list(directory.glob(pattern))
+        
+        total_chunks = 0
+        processed_files = 0
+        errors = []
+        
+        for file_path in files:
+            try:
+                document = self.process_document(file_path)
+                chunks_added = self.ingest_document(document)
+                total_chunks += chunks_added
+                processed_files += 1
+            except Exception as e:
+                errors.append({"file": str(file_path), "error": str(e)})
+        
+        return {
+            "processed_files": processed_files,
+            "total_chunks": total_chunks,
+            "errors": errors,
+            "collection_name": self.collection_name
+        }

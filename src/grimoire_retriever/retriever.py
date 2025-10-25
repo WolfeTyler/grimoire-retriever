@@ -1,179 +1,136 @@
-"""Retriever module for semantic search over lore documents."""
+"""Retriever module for querying lore from ChromaDB."""
 
-from typing import Optional
+from typing import List, Optional
 
 import chromadb
-from sentence_transformers import SentenceTransformer
+from chromadb.config import Settings as ChromaSettings
 
-from grimoire_retriever.config import settings
-from grimoire_retriever.models import LoreChunk
-from grimoire_retriever.schemas import SearchResult, CitedSnippet
+from .config import settings
+from .schemas import QueryResult, SourceSnippet
+from .embeddings import get_embedding_service
 
 
 class LoreRetriever:
-    """Retrieves relevant lore chunks using semantic similarity search."""
-
-    def __init__(
-        self,
-        persist_directory: Optional[str] = None,
-        collection_name: Optional[str] = None,
-        model_name: Optional[str] = None,
-    ):
-        """Initialize the retriever with ChromaDB and embedding model.
-
+    """Retrieves relevant lore snippets from the vector database."""
+    
+    def __init__(self, collection_name: Optional[str] = None):
+        """Initialize the retriever with ChromaDB connection.
+        
         Args:
-            persist_directory: Directory for ChromaDB persistence.
-            collection_name: Name of the ChromaDB collection.
-            model_name: Name of the sentence-transformer model.
+            collection_name: Name of the collection to query. Defaults to settings value.
         """
-        self.persist_directory = persist_directory or settings.chroma_persist_directory
         self.collection_name = collection_name or settings.collection_name
-        self.model_name = model_name or settings.embedding_model
-
-        self._client: Optional[chromadb.PersistentClient] = None
-        self._collection: Optional[chromadb.Collection] = None
-        self._embedding_model: Optional[SentenceTransformer] = None
-
+        self._client: Optional[chromadb.Client] = None
+        self._collection = None
+        self._embedding_service = get_embedding_service()
+    
     @property
-    def client(self) -> chromadb.PersistentClient:
-        """Lazy-load ChromaDB client."""
+    def client(self) -> chromadb.Client:
+        """Get or create the ChromaDB client."""
         if self._client is None:
-            self._client = chromadb.PersistentClient(path=self.persist_directory)
+            self._client = chromadb.PersistentClient(
+                path=settings.chroma_persist_directory,
+                settings=ChromaSettings(anonymized_telemetry=False)
+            )
         return self._client
-
+    
     @property
-    def collection(self) -> chromadb.Collection:
-        """Lazy-load ChromaDB collection."""
+    def collection(self):
+        """Get the ChromaDB collection."""
         if self._collection is None:
             self._collection = self.client.get_or_create_collection(
                 name=self.collection_name,
-                metadata={"hnsw:space": "cosine"},
+                metadata={"hnsw:space": "cosine"}
             )
         return self._collection
-
-    @property
-    def embedding_model(self) -> SentenceTransformer:
-        """Lazy-load embedding model."""
-        if self._embedding_model is None:
-            self._embedding_model = SentenceTransformer(self.model_name)
-        return self._embedding_model
-
-    def embed_query(self, query: str) -> list[float]:
-        """Generate embedding for a query string.
-
-        Args:
-            query: The search query.
-
-        Returns:
-            Embedding vector as list of floats.
-        """
-        embedding = self.embedding_model.encode(query, convert_to_numpy=True)
-        return embedding.tolist()
-
-    def search(
+    
+    def query(
         self,
-        query: str,
+        question: str,
         n_results: int = 5,
-        min_score: float = 0.0,
-    ) -> SearchResult:
-        """Search for relevant lore chunks.
-
+        min_relevance: float = 0.0
+    ) -> QueryResult:
+        """Query the lore database with a natural language question.
+        
         Args:
-            query: Natural language search query.
+            question: The question to search for.
             n_results: Maximum number of results to return.
-            min_score: Minimum similarity score threshold (0-1).
-
+            min_relevance: Minimum relevance score (0-1) to include results.
+            
         Returns:
-            SearchResult containing query and matching snippets.
+            QueryResult containing the question and relevant source snippets.
         """
-        query_embedding = self.embed_query(query)
-
+        query_embedding = self._embedding_service.embed_text(question)
+        
         results = self.collection.query(
             query_embeddings=[query_embedding],
             n_results=n_results,
-            include=["documents", "metadatas", "distances"],
+            include=["documents", "metadatas", "distances"]
         )
-
+        
         snippets = []
-        if results["ids"] and results["ids"][0]:
-            for idx, chunk_id in enumerate(results["ids"][0]):
-                # ChromaDB returns distances, convert to similarity score
-                # For cosine distance: similarity = 1 - distance
+        
+        if results["documents"] and results["documents"][0]:
+            for idx, doc in enumerate(results["documents"][0]):
                 distance = results["distances"][0][idx] if results["distances"] else 0
-                score = 1.0 - distance
-
-                if score < min_score:
+                relevance = 1 - distance
+                
+                if relevance < min_relevance:
                     continue
-
-                document = results["documents"][0][idx] if results["documents"] else ""
+                
                 metadata = results["metadatas"][0][idx] if results["metadatas"] else {}
-
-                snippet = CitedSnippet(
-                    chunk_id=chunk_id,
-                    content=document,
+                
+                snippet = SourceSnippet(
+                    content=doc,
                     source_file=metadata.get("source_file", "unknown"),
-                    heading=metadata.get("heading"),
-                    score=round(score, 4),
+                    chunk_index=metadata.get("chunk_index", 0),
+                    relevance_score=relevance,
+                    metadata=metadata
                 )
                 snippets.append(snippet)
-
-        return SearchResult(
-            query=query,
+        
+        snippets.sort(key=lambda x: x.relevance_score, reverse=True)
+        
+        return QueryResult(
+            question=question,
             snippets=snippets,
-            total_results=len(snippets),
+            total_results=len(snippets)
         )
-
-    def get_chunk_by_id(self, chunk_id: str) -> Optional[LoreChunk]:
-        """Retrieve a specific chunk by its ID.
-
+    
+    def get_similar_chunks(
+        self,
+        text: str,
+        n_results: int = 5,
+        exclude_source: Optional[str] = None
+    ) -> List[SourceSnippet]:
+        """Find chunks similar to the given text.
+        
         Args:
-            chunk_id: The unique identifier of the chunk.
-
+            text: Text to find similar chunks for.
+            n_results: Number of results to return.
+            exclude_source: Source file to exclude from results.
+            
         Returns:
-            LoreChunk if found, None otherwise.
+            List of similar source snippets.
         """
-        result = self.collection.get(
-            ids=[chunk_id],
-            include=["documents", "metadatas", "embeddings"],
-        )
-
-        if not result["ids"]:
-            return None
-
-        metadata = result["metadatas"][0] if result["metadatas"] else {}
-        document = result["documents"][0] if result["documents"] else ""
-        embedding = result["embeddings"][0] if result["embeddings"] else None
-
-        return LoreChunk(
-            chunk_id=chunk_id,
-            content=document,
-            source_file=metadata.get("source_file", "unknown"),
-            heading=metadata.get("heading"),
-            chunk_index=metadata.get("chunk_index", 0),
-            embedding=embedding,
-        )
-
-    def get_collection_stats(self) -> dict:
-        """Get statistics about the indexed collection.
-
+        result = self.query(text, n_results=n_results * 2)
+        
+        snippets = result.snippets
+        if exclude_source:
+            snippets = [s for s in snippets if s.source_file != exclude_source]
+        
+        return snippets[:n_results]
+    
+    def collection_stats(self) -> dict:
+        """Get statistics about the collection.
+        
         Returns:
             Dictionary with collection statistics.
         """
         count = self.collection.count()
         return {
             "collection_name": self.collection_name,
-            "document_count": count,
-            "embedding_model": self.model_name,
+            "total_chunks": count,
+            "embedding_model": settings.embedding_model,
+            "embedding_dimension": self._embedding_service.dimension
         }
-
-
-# Global retriever instance for convenience
-_retriever: Optional[LoreRetriever] = None
-
-
-def get_retriever() -> LoreRetriever:
-    """Get or create the global retriever instance."""
-    global _retriever
-    if _retriever is None:
-        _retriever = LoreRetriever()
-    return _retriever
