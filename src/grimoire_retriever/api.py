@@ -1,64 +1,47 @@
-"""FastAPI application for querying lore with natural language."""
+"""FastAPI application for lore retrieval."""
 
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
-import logging
 
-from .schemas import QueryRequest, QueryResponse, Citation, HealthResponse
-from .retriever import LoreRetriever
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+
 from .config import settings
+from .retriever import LoreRetriever
+from .schemas import (
+    QueryRequest,
+    QueryResponse,
+    HealthResponse,
+    CollectionStats,
+    SourceSnippet,
+)
 
-logger = logging.getLogger(__name__)
 
-# Global retriever instance
-_retriever: Optional[LoreRetriever] = None
-
-
-def get_retriever() -> LoreRetriever:
-    """Dependency to get the retriever instance."""
-    if _retriever is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Retriever not initialized. Please try again later."
-        )
-    return _retriever
+retriever: Optional[LoreRetriever] = None
+start_time: float = 0
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan handler for startup and shutdown."""
-    global _retriever
-    
-    # Startup
-    logger.info("Initializing Grimoire Retriever...")
-    try:
-        _retriever = LoreRetriever(
-            collection_name=settings.collection_name,
-            persist_directory=settings.chroma_persist_dir,
-            model_name=settings.embedding_model
-        )
-        logger.info("Retriever initialized successfully")
-    except Exception as e:
-        logger.error(f"Failed to initialize retriever: {e}")
-        raise
-    
+    """Manage application lifespan."""
+    global retriever, start_time
+    start_time = time.time()
+    retriever = LoreRetriever(
+        collection_name=settings.collection_name,
+        persist_directory=settings.chroma_persist_directory,
+    )
     yield
-    
-    # Shutdown
-    logger.info("Shutting down Grimoire Retriever...")
-    _retriever = None
+    retriever = None
 
 
 app = FastAPI(
     title="Grimoire Retriever",
     description="A RAG-powered lore notes search utility for fantasy world-building content",
     version="0.1.0",
-    lifespan=lifespan
+    lifespan=lifespan,
 )
 
-# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -69,87 +52,98 @@ app.add_middleware(
 
 
 @app.get("/health", response_model=HealthResponse)
-async def health_check():
-    """Check if the service is healthy and ready."""
-    retriever_ready = _retriever is not None
+async def health_check() -> HealthResponse:
+    """Check API health status."""
+    global start_time
+    uptime = time.time() - start_time if start_time > 0 else 0
     
-    collection_size = 0
-    if retriever_ready:
+    chroma_connected = False
+    if retriever is not None:
         try:
-            collection_size = _retriever.get_collection_size()
+            retriever.collection.count()
+            chroma_connected = True
         except Exception:
-            retriever_ready = False
+            chroma_connected = False
     
     return HealthResponse(
-        status="healthy" if retriever_ready else "unhealthy",
-        retriever_ready=retriever_ready,
-        collection_size=collection_size
+        status="healthy" if chroma_connected else "degraded",
+        version="0.1.0",
+        uptime_seconds=uptime,
+        chroma_connected=chroma_connected,
     )
+
+
+@app.get("/stats", response_model=CollectionStats)
+async def get_collection_stats() -> CollectionStats:
+    """Get statistics about the lore collection."""
+    if retriever is None:
+        raise HTTPException(status_code=503, detail="Retriever not initialized")
+    
+    try:
+        count = retriever.collection.count()
+        
+        # Get sample of documents to extract unique sources
+        unique_sources = set()
+        if count > 0:
+            results = retriever.collection.get(
+                limit=min(count, 1000),
+                include=["metadatas"]
+            )
+            if results and results.get("metadatas"):
+                for metadata in results["metadatas"]:
+                    if metadata and "source" in metadata:
+                        unique_sources.add(metadata["source"])
+        
+        return CollectionStats(
+            collection_name=settings.collection_name,
+            total_chunks=count,
+            unique_sources=len(unique_sources),
+            embedding_model=settings.embedding_model,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to get stats: {str(e)}")
 
 
 @app.post("/query", response_model=QueryResponse)
 async def query_lore(
     request: QueryRequest,
-    retriever: LoreRetriever = Depends(get_retriever)
-):
-    """
-    Query the lore database with a natural language question.
+) -> QueryResponse:
+    """Query the lore database with a natural language question."""
+    if retriever is None:
+        raise HTTPException(status_code=503, detail="Retriever not initialized")
     
-    Returns relevant passages with citations to source documents.
-    """
     try:
         results = retriever.query(
             query_text=request.query,
             n_results=request.n_results,
-            min_relevance=request.min_relevance
+            min_relevance=request.min_relevance,
         )
         
-        citations = []
-        for result in results:
-            citation = Citation(
-                content=result.content,
-                source_file=result.source_file,
-                chunk_index=result.chunk_index,
-                relevance_score=result.relevance_score,
-                metadata=result.metadata
+        snippets = [
+            SourceSnippet(
+                content=r["content"],
+                source=r["source"],
+                chunk_index=r["chunk_index"],
+                relevance_score=r["relevance_score"],
             )
-            citations.append(citation)
-        
-        # Generate a simple answer summary
-        if citations:
-            answer = f"Found {len(citations)} relevant passage(s) from your lore collection."
-        else:
-            answer = "No relevant passages found for your query."
+            for r in results
+        ]
         
         return QueryResponse(
             query=request.query,
-            answer=answer,
-            citations=citations
+            snippets=snippets,
+            total_results=len(snippets),
         )
-        
     except Exception as e:
-        logger.error(f"Query failed: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to process query: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Query failed: {str(e)}")
 
 
-@app.get("/collections/stats")
-async def get_collection_stats(
-    retriever: LoreRetriever = Depends(get_retriever)
-):
-    """Get statistics about the current lore collection."""
-    try:
-        size = retriever.get_collection_size()
-        return {
-            "collection_name": settings.collection_name,
-            "total_chunks": size,
-            "embedding_model": settings.embedding_model
-        }
-    except Exception as e:
-        logger.error(f"Failed to get collection stats: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get collection stats: {str(e)}"
-        )
+@app.get("/search", response_model=QueryResponse)
+async def search_lore(
+    q: str = Query(..., description="Search query"),
+    n: int = Query(default=5, ge=1, le=20, description="Number of results"),
+    min_relevance: float = Query(default=0.0, ge=0.0, le=1.0, description="Minimum relevance score"),
+) -> QueryResponse:
+    """Search lore using GET request with query parameters."""
+    request = QueryRequest(query=q, n_results=n, min_relevance=min_relevance)
+    return await query_lore(request)
