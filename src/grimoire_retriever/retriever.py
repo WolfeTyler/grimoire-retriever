@@ -1,177 +1,164 @@
-"""Retriever module for querying lore from ChromaDB."""
+"""Document retrieval from ChromaDB."""
 
 import logging
 from typing import Optional
 
 import chromadb
-from chromadb.config import Settings
 
 from .config import settings
-from .embeddings import EmbeddingGenerator
+from .embeddings import EmbeddingService
 from .schemas import RetrievalResult, SourceSnippet
+from .utils import (
+    RetrievalError,
+    retry_with_backoff,
+    timing_decorator,
+    normalize_query,
+    truncate_text,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class LoreRetriever:
     """Retrieves relevant lore snippets from ChromaDB."""
-
+    
     def __init__(
         self,
-        collection_name: str = "grimoire_lore",
-        persist_directory: Optional[str] = None,
+        embedding_service: Optional[EmbeddingService] = None,
+        collection_name: Optional[str] = None,
     ):
         """Initialize the retriever.
-
+        
         Args:
-            collection_name: Name of the ChromaDB collection.
-            persist_directory: Directory for ChromaDB persistence.
+            embedding_service: Service for generating embeddings
+            collection_name: Name of the ChromaDB collection
         """
-        self.collection_name = collection_name
-        self.persist_directory = persist_directory or settings.chroma_persist_directory
-
-        try:
-            self.client = chromadb.PersistentClient(
-                path=self.persist_directory,
-                settings=Settings(anonymized_telemetry=False),
-            )
-        except Exception as e:
-            logger.error(f"Failed to initialize ChromaDB client: {e}")
-            raise RuntimeError(f"Could not connect to ChromaDB: {e}") from e
-
-        self.embedding_generator = EmbeddingGenerator()
-        self._collection = None
-
-    @property
-    def collection(self):
+        self.embedding_service = embedding_service or EmbeddingService()
+        self.collection_name = collection_name or settings.collection_name
+        
+        self._client = chromadb.PersistentClient(path=str(settings.chroma_persist_dir))
+        self._collection = self._get_or_create_collection()
+        
+        logger.info(f"LoreRetriever initialized with collection '{self.collection_name}'")
+    
+    def _get_or_create_collection(self) -> chromadb.Collection:
         """Get or create the ChromaDB collection."""
-        if self._collection is None:
-            try:
-                self._collection = self.client.get_collection(name=self.collection_name)
-            except Exception as e:
-                logger.warning(f"Collection '{self.collection_name}' not found: {e}")
-                raise ValueError(
-                    f"Collection '{self.collection_name}' does not exist. "
-                    "Please run ingestion first."
-                ) from e
-        return self._collection
-
+        return self._client.get_or_create_collection(
+            name=self.collection_name,
+            metadata={"hnsw:space": "cosine"},
+        )
+    
+    @timing_decorator
+    @retry_with_backoff(max_retries=2, exceptions=(Exception,))
     def retrieve(
         self,
         query: str,
-        n_results: int = 5,
-        min_score: float = 0.0,
+        top_k: Optional[int] = None,
+        min_score: Optional[float] = None,
     ) -> RetrievalResult:
         """Retrieve relevant lore snippets for a query.
-
+        
         Args:
-            query: Natural language query.
-            n_results: Maximum number of results to return.
-            min_score: Minimum similarity score threshold (0-1).
-
+            query: Natural language query
+            top_k: Maximum number of results to return
+            min_score: Minimum similarity score threshold
+            
         Returns:
-            RetrievalResult containing matched snippets.
+            RetrievalResult containing matching snippets
+            
+        Raises:
+            RetrievalError: If retrieval fails
         """
-        if not query or not query.strip():
-            logger.warning("Empty query received")
-            return RetrievalResult(
-                query=query,
-                snippets=[],
-                total_results=0,
-            )
-
-        query = query.strip()
-        logger.info(f"Retrieving lore for query: {query[:50]}...")
-
+        top_k = top_k or settings.top_k
+        min_score = min_score if min_score is not None else settings.min_similarity_score
+        
+        # Normalize the query
+        normalized_query = normalize_query(query)
+        if not normalized_query:
+            raise RetrievalError("Query cannot be empty")
+        
+        logger.debug(f"Retrieving top {top_k} results for query: {truncate_text(normalized_query, 100)}")
+        
         try:
-            query_embedding = self.embedding_generator.generate(query)
-        except Exception as e:
-            logger.error(f"Failed to generate query embedding: {e}")
-            raise RuntimeError(f"Embedding generation failed: {e}") from e
-
-        try:
-            results = self.collection.query(
+            # Generate query embedding
+            query_embedding = self.embedding_service.embed_query(normalized_query)
+            
+            # Query ChromaDB
+            results = self._collection.query(
                 query_embeddings=[query_embedding],
-                n_results=n_results,
+                n_results=top_k,
                 include=["documents", "metadatas", "distances"],
             )
-        except Exception as e:
-            logger.error(f"ChromaDB query failed: {e}")
-            raise RuntimeError(f"Database query failed: {e}") from e
-
-        snippets = []
-
-        # Handle empty results
-        if not results or not results.get("ids") or not results["ids"][0]:
-            logger.info(f"No results found for query: {query[:50]}...")
+            
+            # Process results
+            snippets = self._process_results(results, min_score)
+            
+            logger.info(f"Retrieved {len(snippets)} relevant snippets for query")
+            
             return RetrievalResult(
                 query=query,
-                snippets=[],
-                total_results=0,
+                snippets=snippets,
+                total_results=len(snippets),
             )
-
-        ids = results["ids"][0]
-        documents = results.get("documents", [[]])[0]
-        metadatas = results.get("metadatas", [[]])[0]
-        distances = results.get("distances", [[]])[0]
-
-        for i, doc_id in enumerate(ids):
-            # Convert distance to similarity score (ChromaDB uses L2 distance)
-            # Lower distance = higher similarity
-            distance = distances[i] if i < len(distances) else 0
-            score = 1.0 / (1.0 + distance)
-
+            
+        except Exception as e:
+            logger.error(f"Retrieval failed: {e}")
+            raise RetrievalError(f"Failed to retrieve documents: {e}") from e
+    
+    def _process_results(
+        self,
+        results: dict,
+        min_score: float,
+    ) -> list[SourceSnippet]:
+        """Process raw ChromaDB results into SourceSnippets.
+        
+        Args:
+            results: Raw results from ChromaDB query
+            min_score: Minimum similarity score threshold
+            
+        Returns:
+            List of SourceSnippet objects
+        """
+        snippets = []
+        
+        if not results["documents"] or not results["documents"][0]:
+            return snippets
+        
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0] if results["metadatas"] else [{}] * len(documents)
+        distances = results["distances"][0] if results["distances"] else [0.0] * len(documents)
+        
+        for doc, metadata, distance in zip(documents, metadatas, distances):
+            # Convert distance to similarity score (ChromaDB uses L2/cosine distance)
+            score = 1.0 - distance
+            
             if score < min_score:
                 continue
-
-            document = documents[i] if i < len(documents) else ""
-            metadata = metadatas[i] if i < len(metadatas) else {}
-
-            if not document:
-                logger.warning(f"Empty document for id {doc_id}, skipping")
-                continue
-
+            
             snippet = SourceSnippet(
-                id=doc_id,
-                content=document,
-                source_file=metadata.get("source_file", "unknown"),
+                content=doc,
+                source=metadata.get("source", "unknown"),
                 chunk_index=metadata.get("chunk_index", 0),
                 score=score,
                 metadata=metadata,
             )
             snippets.append(snippet)
-
-        logger.info(f"Retrieved {len(snippets)} snippets for query")
-
-        return RetrievalResult(
-            query=query,
-            snippets=snippets,
-            total_results=len(snippets),
-        )
-
+        
+        return snippets
+    
     def get_collection_stats(self) -> dict:
         """Get statistics about the collection.
-
+        
         Returns:
-            Dictionary with collection statistics.
+            Dictionary containing collection statistics
         """
-        try:
-            count = self.collection.count()
-            return {
-                "collection_name": self.collection_name,
-                "document_count": count,
-                "persist_directory": self.persist_directory,
-            }
-        except ValueError:
-            return {
-                "collection_name": self.collection_name,
-                "document_count": 0,
-                "persist_directory": self.persist_directory,
-                "error": "Collection not found",
-            }
-        except Exception as e:
-            logger.error(f"Failed to get collection stats: {e}")
-            return {
-                "collection_name": self.collection_name,
-                "error": str(e),
-            }
+        return {
+            "name": self.collection_name,
+            "count": self._collection.count(),
+        }
+    
+    def clear_collection(self) -> None:
+        """Clear all documents from the collection."""
+        self._client.delete_collection(self.collection_name)
+        self._collection = self._get_or_create_collection()
+        logger.info(f"Cleared collection '{self.collection_name}'")
